@@ -13,6 +13,7 @@ import { isTimeCoordinate } from "./timeHandling.ts";
 import { VALUE_TRANSFORMS } from "./valueTransform.ts";
 import {
   castDataVarToFloat32,
+  decodeFillValue,
   decodeVariableChunkInPlace,
   decodeVariableDataAndGetBounds,
 } from "./variableDecoding.ts";
@@ -1171,7 +1172,7 @@ function maskCoordinateFillValues(
 ) {
   const fillValues = [attrs?._FillValue, attrs?.missing_value]
     .filter((value) => value !== undefined && value !== null)
-    .map((value) => Math.fround(Number(value)));
+    .map((value) => Math.fround(decodeFillValue(value)));
   if (!chunk || fillValues.length === 0) {
     return;
   }

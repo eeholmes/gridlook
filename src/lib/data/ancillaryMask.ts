@@ -1,16 +1,9 @@
 import type * as zarr from "zarrita";
 
-import type { TDataSource, TSources } from "@/lib/types/GlobeTypes.ts";
-
 // CF status flags: a data variable lists flag variables in `ancillary_variables`, and a flag
 // variable describes its values with `flag_values` / `flag_meanings`. Wetting-and-drying models
 // (FVCOM, for one) write numbers at dry and land nodes, so those meanings hide the value.
 const MASKING_MEANINGS = new Set(["dry", "land"]);
-
-export type TFlagMask = {
-  flagVariable: string;
-  maskedValues: number[];
-};
 
 function toList(value: unknown): unknown[] {
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
@@ -32,24 +25,11 @@ export function getMaskedFlagValues(attrs?: zarr.Attributes): number[] {
     .filter((value) => Number.isFinite(value));
 }
 
-/** The first `ancillary_variables` entry that is a status flag with a dry/land meaning. */
-export function findFlagMask(
-  attrs: zarr.Attributes | undefined,
-  datasources: TSources
-): TFlagMask | undefined {
-  const names =
-    typeof attrs?.ancillary_variables === "string"
-      ? attrs.ancillary_variables.split(/\s+/).filter(Boolean)
-      : [];
-  for (const flagVariable of names) {
-    const source = datasources.levels[0]?.datasources[flagVariable] as
-      TDataSource | undefined;
-    const maskedValues = getMaskedFlagValues(source?.attrs);
-    if (maskedValues.length > 0) {
-      return { flagVariable, maskedValues };
-    }
-  }
-  return undefined;
+/** Names listed in a variable's `ancillary_variables` attribute. */
+export function getAncillaryVariableNames(attrs?: zarr.Attributes): string[] {
+  return typeof attrs?.ancillary_variables === "string"
+    ? attrs.ancillary_variables.split(/\s+/).filter(Boolean)
+    : [];
 }
 
 /**

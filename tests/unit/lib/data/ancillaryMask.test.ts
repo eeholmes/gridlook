@@ -3,25 +3,17 @@ import { describe, expect, it } from "vitest";
 import {
   applyFlagMaskInPlace,
   buildFlagSelection,
-  findFlagMask,
+  getAncillaryVariableNames,
   getMaskedFlagValues,
 } from "@/lib/data/ancillaryMask.ts";
-import type { TSources } from "@/lib/types/GlobeTypes.ts";
 
 const KEY = {
   flagValues: "flag_values",
   flagMeanings: "flag_meanings",
   ancillary: "ancillary_variables",
-  wetNodes: "wet_nodes",
 } as const;
 
 const wetFlag = { [KEY.flagValues]: [0, 1], [KEY.flagMeanings]: "dry wet" };
-
-function sourcesWith(attrs: Record<string, unknown>) {
-  return {
-    levels: [{ datasources: { [KEY.wetNodes]: { attrs } } }],
-  } as unknown as TSources;
-}
 
 describe("getMaskedFlagValues", () => {
   it("picks the flag values whose meaning is dry or land", () => {
@@ -40,21 +32,16 @@ describe("getMaskedFlagValues", () => {
   });
 });
 
-describe("findFlagMask", () => {
-  it("finds a status flag named in ancillary_variables", () => {
+describe("getAncillaryVariableNames", () => {
+  it("splits the attribute on whitespace", () => {
     expect(
-      findFlagMask({ [KEY.ancillary]: KEY.wetNodes }, sourcesWith(wetFlag))
-    ).toEqual({ flagVariable: "wet_nodes", maskedValues: [0] });
+      getAncillaryVariableNames({ [KEY.ancillary]: "wet_nodes  other" })
+    ).toEqual(["wet_nodes", "other"]);
   });
 
-  it("ignores variables that are missing or not dry/land flags", () => {
-    expect(
-      findFlagMask({ [KEY.ancillary]: "other" }, sourcesWith(wetFlag))
-    ).toBeUndefined();
-    expect(
-      findFlagMask({ [KEY.ancillary]: KEY.wetNodes }, sourcesWith({}))
-    ).toBeUndefined();
-    expect(findFlagMask({}, sourcesWith(wetFlag))).toBeUndefined();
+  it("returns nothing when the attribute is absent", () => {
+    expect(getAncillaryVariableNames({})).toEqual([]);
+    expect(getAncillaryVariableNames(undefined)).toEqual([]);
   });
 });
 

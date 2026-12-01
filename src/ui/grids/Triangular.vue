@@ -13,7 +13,8 @@ import { useSharedGridLogic } from "./composables/useSharedGridLogic.ts";
 import {
   applyFlagMaskInPlace,
   buildFlagSelection,
-  findFlagMask,
+  getAncillaryVariableNames,
+  getMaskedFlagValues,
 } from "@/lib/data/ancillaryMask.ts";
 import { buildDimensionRangesAndIndices } from "@/lib/data/dimensionHandling.ts";
 import {
@@ -335,35 +336,47 @@ function fetchVariableData(selection: (number | null | zarr.Slice)[]) {
   });
 }
 
-// Hide values at dry and land locations when the variable names a CF status flag for them.
+// Hide values at dry and land locations when the variable names a CF status flag for them. The
+// flag is opened from the data variable's own store, so it does not depend on the dataset listing.
 async function applyAncillaryFlagMask(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
   dimensionNames: string[],
   indices: (number | null | zarr.Slice)[],
   data: Float32Array<ArrayBufferLike>
 ) {
-  const mask = findFlagMask(datavar.attrs, props.datasources!);
-  if (!mask) {
-    return;
-  }
-  const flagDimensions = await ZarrDataManager.getDimensionNames(
+  const source = ZarrDataManager.getDatasetSource(
     props.datasources!,
-    mask.flagVariable
+    varnameSelector.value
   );
-  const selection = buildFlagSelection(dimensionNames, indices, flagDimensions);
-  if (!selection) {
+  for (const flagVariable of getAncillaryVariableNames(datavar.attrs)) {
+    const flagArray = await ZarrDataManager.getVariableInfo(
+      source,
+      ZarrDataManager.resolveVariablePath(varnameSelector.value, flagVariable),
+      props.datasources!.zarr_format
+    ).catch(() => undefined);
+    const maskedValues = getMaskedFlagValues(flagArray?.attrs);
+    const selection = flagArray
+      ? buildFlagSelection(
+          dimensionNames,
+          indices,
+          flagArray.dimensionNames ?? []
+        )
+      : undefined;
+    if (maskedValues.length === 0 || !selection) {
+      continue;
+    }
+    const flags = await getGridVariableData({
+      source,
+      variable: ZarrDataManager.resolveVariablePath(
+        varnameSelector.value,
+        flagVariable
+      ),
+      format: props.datasources!.zarr_format,
+      selection,
+    });
+    applyFlagMaskInPlace(data, flags, maskedValues);
     return;
   }
-  const flags = await getGridVariableData({
-    source: ZarrDataManager.getDatasetSource(
-      props.datasources!,
-      mask.flagVariable
-    ),
-    variable: mask.flagVariable,
-    format: props.datasources!.zarr_format,
-    selection,
-  });
-  applyFlagMaskInPlace(data, flags, mask.maskedValues);
 }
 
 // eslint-disable-next-line max-lines-per-function

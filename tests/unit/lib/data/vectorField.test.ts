@@ -5,6 +5,7 @@ import {
   RegularVectorField,
   detectVectorVariablePair,
   levelAxesAreIdentical,
+  regularFieldResolution,
   resolveVectorVariablePair,
 } from "@/lib/data/vectorField.ts";
 
@@ -399,5 +400,103 @@ describe("slow vector-field flow", () => {
     const next = field.advance(0, 0, 0.1);
     expect(next?.longitude).toBeGreaterThan(0);
     expect(next?.longitude).toBeLessThan(0.005);
+  });
+});
+
+describe("regularFieldResolution", () => {
+  it("keeps the one-degree grid and 200 km floor for global fields", () => {
+    expect(
+      regularFieldResolution(20_000_000, -89.5, 89.5, -180, 180, true)
+    ).toEqual({
+      latitudeStep: 1,
+      longitudeStep: 1,
+      interpolationRadiusKm: 200,
+    });
+  });
+
+  it("follows the sample spacing of a dense regional mesh, capped in cells", () => {
+    // NECOFS Casco Bay: 609,144 FVCOM cells over about 1.26 x 1.26 degrees.
+    const resolution = regularFieldResolution(
+      609_144,
+      43.28,
+      44.54,
+      -70.65,
+      -69.39,
+      false
+    );
+    const cells =
+      (Math.ceil(1.26 / resolution.latitudeStep) + 1) *
+      (Math.ceil(1.26 / resolution.longitudeStep) + 1);
+
+    expect(resolution.latitudeStep).toBeLessThan(0.01);
+    expect(resolution.longitudeStep).toBeGreaterThan(resolution.latitudeStep);
+    expect(cells).toBeLessThanOrEqual(1.01 * 512 * 512);
+    expect(cells).toBeGreaterThan(0.9 * 512 * 512);
+    expect(resolution.interpolationRadiusKm).toBeLessThan(5);
+  });
+
+  it("resamples a sparse regional field no coarser than one degree", () => {
+    const resolution = regularFieldResolution(4, -5, 5, -5, 5, false);
+
+    expect(resolution.latitudeStep).toBe(1);
+    expect(resolution.longitudeStep).toBe(1);
+    expect(resolution.interpolationRadiusKm).toBeLessThanOrEqual(1_500);
+  });
+});
+
+function coastalStrips() {
+  // Two strips of water at longitudes 0-0.3 (u = 1) and 0.9-1 (u = -1),
+  // separated by land, sampled every 0.01 degrees.
+  const latitudes: number[] = [];
+  const longitudes: number[] = [];
+  const u: number[] = [];
+  for (let row = 0; row <= 100; row++) {
+    for (let column = 0; column <= 100; column++) {
+      if (column > 30 && column < 90) {
+        continue;
+      }
+      latitudes.push(row / 100);
+      longitudes.push(column / 100);
+      u.push(column <= 30 ? 1 : -1);
+    }
+  }
+  return IrregularVectorField.create(
+    Float32Array.from(latitudes),
+    Float32Array.from(longitudes),
+    Float32Array.from(u),
+    new Float32Array(u.length)
+  );
+}
+
+describe("IrregularVectorField on a dense regional mesh", () => {
+  it("keeps separate water bodies apart and leaves land empty", async () => {
+    const field = (await coastalStrips())!;
+
+    expect(field.sample(0.5, 0.15)?.u).toBeCloseTo(1);
+    expect(field.sample(0.5, 0.95)?.u).toBeCloseTo(-1);
+    expect(field.sample(0.5, 0.6)).toBeUndefined();
+    expect(field.sample(0.5, 0.4)).toBeUndefined();
+  });
+
+  it("leaves an unmeshed island empty", async () => {
+    const latitudes: number[] = [];
+    const longitudes: number[] = [];
+    for (let row = 0; row <= 100; row++) {
+      for (let column = 0; column <= 100; column++) {
+        if (Math.hypot(row - 50, column - 50) > 10) {
+          latitudes.push(row / 100);
+          longitudes.push(column / 100);
+        }
+      }
+    }
+    const field = (await IrregularVectorField.create(
+      Float32Array.from(latitudes),
+      Float32Array.from(longitudes),
+      new Float32Array(latitudes.length).fill(1),
+      new Float32Array(latitudes.length)
+    ))!;
+
+    expect(field.sample(0.5, 0.5)).toBeUndefined();
+    expect(field.sample(0.5, 0.3)?.u).toBeCloseTo(1);
   });
 });

@@ -1,4 +1,4 @@
-import type * as zarr from "zarrita";
+import * as zarr from "zarrita";
 
 import { currentLevel } from "./levels.ts";
 
@@ -8,6 +8,8 @@ import { VALUE_TRANSFORMS } from "@/lib/data/valueTransform.ts";
 import {
   castDataVarToFloat32,
   decodeVariableDataAndGetBounds,
+  getFillValue,
+  getMissingValue,
 } from "@/lib/data/variableDecoding.ts";
 import {
   getVariableGroup,
@@ -39,6 +41,18 @@ type TCoordinateInfo = TStreamlineLevelInfo & {
   attrs: zarr.Attributes;
 };
 
+type TCoordinateValue = number | bigint | string;
+
+type TCoordinateChunk = {
+  data: ArrayLike<TCoordinateValue> | Iterable<TCoordinateValue>;
+  shape: number[];
+  stride: number[];
+};
+
+// Profiles read from a multi-dimensional vertical coordinate, such as FVCOM's
+// siglay(siglay, node), to find one without fill values.
+const LEVEL_PROBE_COLUMNS = 64;
+
 type TLevelDimension = {
   dimensionIndex: number;
   info: TCoordinateInfo;
@@ -59,6 +73,86 @@ function fallbackCoordinateInfo(
     values: Array.from({ length: size }, (_, index) => index),
     attrs: {},
   };
+}
+
+/**
+ * Level labels from a coordinate read along its level axis: the first
+ * profile whose values are all valid, or undefined when there is none.
+ */
+export function levelCoordinateValues(
+  chunk: TCoordinateChunk,
+  levelAxis: number,
+  size: number,
+  isMissing: (value: number) => boolean
+): TCoordinateValue[] | undefined {
+  if (levelAxis < 0 || chunk.shape[levelAxis] !== size || size === 0) {
+    return undefined;
+  }
+  const data = Array.from(chunk.data as ArrayLike<TCoordinateValue>);
+  const levelStride = chunk.stride[levelAxis];
+  for (let start = 0; start < data.length; start++) {
+    if (Math.floor(start / levelStride) % size !== 0) {
+      continue;
+    }
+    const values = Array.from(
+      { length: size },
+      (_, index) => data[start + index * levelStride]
+    );
+    if (
+      values.every(
+        (value) =>
+          typeof value !== "number" ||
+          (Number.isFinite(value) && !isMissing(value))
+      )
+    ) {
+      return values;
+    }
+  }
+  return undefined;
+}
+
+function coordinateMissingTest(coordinate: TDataVar) {
+  const sentinels = [getFillValue(coordinate), getMissingValue(coordinate)]
+    .filter(Number.isFinite)
+    .map(Math.fround);
+  const validMin = Number(coordinate.attrs.valid_min ?? -Infinity);
+  const validMax = Number(coordinate.attrs.valid_max ?? Infinity);
+  return (value: number) =>
+    sentinels.includes(Math.fround(value)) ||
+    value < validMin ||
+    value > validMax;
+}
+
+function coordinateLevelAxis(coordinate: TDataVar, dimensionName: string) {
+  if (coordinate.shape.length === 1) {
+    return 0;
+  }
+  const dimensionNames = (coordinate.dimensionNames ??
+    coordinate.attrs._ARRAY_DIMENSIONS) as string[] | undefined;
+  return dimensionNames?.indexOf(dimensionName) ?? -1;
+}
+
+async function readLevelValues(
+  coordinate: TDataVar,
+  dimensionName: string,
+  size: number
+) {
+  const levelAxis = coordinateLevelAxis(coordinate, dimensionName);
+  const selection = coordinate.shape.map((length, axis) =>
+    axis === levelAxis
+      ? null
+      : zarr.slice(0, Math.min(length, LEVEL_PROBE_COLUMNS))
+  );
+  const chunk = (await ZarrDataManager.getVariableDataFromArray(
+    coordinate,
+    selection
+  )) as TCoordinateChunk;
+  return levelCoordinateValues(
+    chunk,
+    levelAxis,
+    size,
+    coordinateMissingTest(coordinate)
+  );
 }
 
 // TODO: Consolidate coordinate loading and caching with dimensionData.ts
@@ -89,13 +183,16 @@ async function loadCoordinateInfo(
         path,
         datasources.zarr_format
       );
-      const rawValues = (
-        await ZarrDataManager.getVariableDataFromArray(coordinate, [null])
-      ).data as ArrayLike<number | bigint | string>;
+      const values = await readLevelValues(coordinate, dimensionName, size);
       const attrs = coordinate.attrs;
+      if (!values) {
+        // Keep the attributes, which identify the axis as vertical, but
+        // label levels by index rather than by unusable values.
+        return { ...fallbackCoordinateInfo(dimensionName, size), attrs };
+      }
       return {
         dimensionName,
-        values: Array.from(rawValues),
+        values,
         units: attrs.units as string | undefined,
         longName: (attrs.long_name ?? attrs.standard_name) as
           string | undefined,

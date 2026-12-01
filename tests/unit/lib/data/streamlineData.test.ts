@@ -1,7 +1,10 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as zarr from "zarrita";
 
-import { loadVectorComponents } from "@/lib/data/streamlineData.ts";
+import {
+  levelCoordinateValues,
+  loadVectorComponents,
+} from "@/lib/data/streamlineData.ts";
 import { ZarrDataManager } from "@/lib/data/ZarrDataManager.ts";
 import { getGridVariableData } from "@/lib/grids/gridDataWorkerClient.ts";
 import { ZARR_FORMAT, type TSources } from "@/lib/types/GlobeTypes.ts";
@@ -315,4 +318,131 @@ it("explains when vector components do not match the displayed grid", async () =
   expect(components?.incompatibility).toContain(
     "do not match the displayed grid"
   );
+});
+
+describe("levelCoordinateValues", () => {
+  const isFill = (value: number) => value === Math.fround(9.96921e36);
+
+  it("reads a one-dimensional coordinate as is", () => {
+    expect(
+      levelCoordinateValues(
+        { data: new Float32Array([1000, 850]), shape: [2], stride: [1] },
+        0,
+        2,
+        isFill
+      )
+    ).toEqual([1000, 850]);
+  });
+
+  it("takes the first complete profile of a (level, node) coordinate", () => {
+    const fill = Math.fround(9.96921e36);
+    // siglay(siglay=2, node=3); node 0 is a fill column.
+    const data = new Float32Array([fill, -0.25, -0.2, fill, -0.75, -0.7]);
+
+    expect(
+      levelCoordinateValues(
+        { data, shape: [2, 3], stride: [3, 1] },
+        0,
+        2,
+        isFill
+      )
+    ).toEqual([-0.25, -0.75]);
+    expect(
+      levelCoordinateValues(
+        { data, shape: [3, 2], stride: [1, 3] },
+        1,
+        2,
+        isFill
+      )
+    ).toEqual([-0.25, -0.75]);
+  });
+
+  it("gives up on a coordinate without a valid profile or matching size", () => {
+    const data = new Float32Array([NaN, 9.96921e36]);
+    expect(
+      levelCoordinateValues({ data, shape: [2], stride: [1] }, 0, 2, isFill)
+    ).toBeUndefined();
+    expect(
+      levelCoordinateValues({ data, shape: [2], stride: [1] }, 0, 3, isFill)
+    ).toBeUndefined();
+    expect(
+      levelCoordinateValues({ data, shape: [2], stride: [1] }, -1, 2, isFill)
+    ).toBeUndefined();
+  });
+});
+
+function sigmaLayerVariable() {
+  return {
+    attrs: {
+      _FillValue: 9.96921e36,
+      long_name: "Sigma Layers", // eslint-disable-line camelcase
+      standard_name: "ocean_sigma_coordinate", // eslint-disable-line camelcase
+      positive: "up",
+      units: "sigma_level",
+      valid_min: -1, // eslint-disable-line camelcase
+      valid_max: 0, // eslint-disable-line camelcase
+    },
+    dimensionNames: ["siglay", "node"],
+    shape: [2, 1000],
+  } as unknown as TDataVar;
+}
+
+function loadSigmaComponents(coordinateData: Float32Array) {
+  vi.spyOn(ZarrDataManager, "getDimensionNames").mockResolvedValue([
+    "time",
+    "siglay",
+    "nele",
+  ]);
+  vi.spyOn(ZarrDataManager, "getDatasetSource").mockImplementation(
+    (allSources, variable) => allSources.levels[0].datasources[variable]
+  );
+  vi.spyOn(ZarrDataManager, "getVariableInfo").mockResolvedValue(
+    sigmaLayerVariable()
+  );
+  const read = vi
+    .spyOn(ZarrDataManager, "getVariableDataFromArray")
+    .mockResolvedValue({ data: coordinateData, shape: [2, 2], stride: [2, 1] });
+  vi.mocked(getGridVariableData).mockResolvedValue(new Float32Array([1, 2]));
+  return {
+    read,
+    components: loadVectorComponents({
+      pair: { u: "u", v: "v", kind: "u/v" },
+      datasources: sources(),
+      getDataVar: vi.fn().mockResolvedValue(dataVariable([10, 2, 2])),
+      currentDimensionNames: ["time", "nele"],
+      currentIndices: [0, null],
+      spatialDimensionNames: ["nele"],
+      expectedDataLength: 2,
+    }),
+  };
+}
+
+it("labels FVCOM sigma layers from a valid node profile", async () => {
+  const { read, components } = loadSigmaComponents(
+    new Float32Array([9.96921e36, -0.25, 9.96921e36, -0.75])
+  );
+
+  expect((await components)?.levelInfo).toEqual({
+    dimensionName: "siglay",
+    values: [-0.25, -0.75],
+    units: "sigma_level",
+    longName: "Sigma Layers",
+  });
+  // Only a few node profiles are read, not the whole (siglay, node) array.
+  const selection = read.mock.calls[0][1]!;
+  expect(selection[0]).toBeNull();
+  expect(selection[1]).toMatchObject({ start: 0, stop: 64 });
+});
+
+it("labels sigma layers by index when every profile is fill", async () => {
+  const { components } = loadSigmaComponents(
+    new Float32Array(4).fill(9.96921e36)
+  );
+
+  expect((await components)?.levelInfo).toEqual({
+    dimensionName: "siglay",
+    values: [0, 1],
+    units: undefined,
+    longName: undefined,
+  });
 });

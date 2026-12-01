@@ -196,6 +196,8 @@ function updateGeometryBatch(batch: TGridPositionBatch) {
     projectionHelper.value.type
   );
   mesh.frustumCulled = false;
+  // Without data every vertex would draw as 0, so show the mesh once its values arrive.
+  mesh.visible = false;
   meshes[batch.batchIndex] = mesh;
   getScene()?.add(mesh);
 }
@@ -205,6 +207,7 @@ function updateDataBatch(batch: TGridDataValueBatch) {
   if (!mesh) {
     throw new Error(`Missing triangular mesh batch ${batch.batchIndex}.`);
   }
+  mesh.visible = true;
   const dataAttribute = mesh.geometry.getAttribute("data_value");
   if (dataAttribute) {
     if (dataAttribute.count !== batch.dataValues.length) {

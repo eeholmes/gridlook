@@ -1,4 +1,4 @@
-# Handoff — 2026-11-18 (session 11)
+# Handoff — 2026-12-01 (session 12)
 
 Read this at the start of a new session. Cross-referenced by `CLAUDE.md`.
 
@@ -7,13 +7,18 @@ own document under `claude/` is a pointer, not a retelling.
 
 ## Status
 
-- **`main` (`7da5627`) is level with `upstream/main`** (`58de946`, v1.8.1)
-  and 57 commits ahead. Session 11 did the v1.8.1 merge as PRs #34 (the merge,
-  #27), #35 (catalog fields → `tags`, #28), #36 (the volume field stays
-  linear, #29) and #37 (docs, #30), all merged 2026-11-18. None was checked in
-  a browser. Each PR body lists what was and was not tested. Keep the gap
-  small: the fork is a staging area for work meant to go upstream, not a
-  variant, so merging upstream is routine maintenance rather than an event.
+- **`main` (`5f8c216`) holds all of `upstream/main`** (`669b003`, v1.9.0 +
+  d70-t#274, #276, #277, merged as PR #49 on 2026-12-01) and is 77 commits
+  ahead. Not checked in a browser. What the merge settled:
+  - Conflicts kept both sides: `fetchClient` plus upstream's range coalescing
+    in `icechunkStore.ts`; RGB channels in `Regular.vue` stay
+    `VALUE_TRANSFORMS.LINEAR`. The new multiscale backdrop decodes follow the
+    selected transform on purpose.
+  - Upstream's view-based loading applies only to the non-coarsest levels of
+    multiscale datasets, so single-level stores (#15, #16) still load whole.
+  - Comments went on #45 (the MITHO half is fixed by d70-t#276), #15 and #16.
+    Keep the gap small: the fork is a staging area for work meant to go
+    upstream, not a variant, so merging upstream is routine maintenance.
 - **The Pages deploy builds on Node 24 since PR #39.** The first deploy after
   it succeeded on v24.22.3. https://eeholmes.github.io/gridlook rebuilds on
   every push to `main`.
@@ -25,16 +30,16 @@ own document under `claude/` is a pointer, not a retelling.
   - **Not done:** the derived vector magnitude is computed from linear
     components and is never log10'd, so it is shown linear, with linear
     units, even when log10 is selected. Now issue #38.
-- **The fork's delta is about 31 files under `src/` and `tests/`** (11
-  fork-only, 20 edits to upstream files, counted after #34; was 36). The fork
+- **The fork's delta is 34 files under `src/` and `tests/`** (counted
+  2026-12-01, after #50; 31 after #34). Three of them are the base64 fix,
+  which leaves the delta if d70-t#282 merges. The fork
   no longer touches `CatalogPanel.vue` or `catalog.ts`.
   That number is the thing to keep small.
 - **Open issues:** #13 (shelved), #14, #15, #16, #20, #25 (deck-gl, never
-  triaged), #38. Session 11 triaged the list against the merged code. Closed:
-  #17 and #21, done upstream by `d3514c5` (histogram messages for empty and
-  constant slices, with no toast); #1, whose task, `comparison.md`, was done;
-  and #27–#30. #13 and #16 got comments on what the merge changed for them.
-  `main` is the only branch on `origin`.
+  triaged), #38, and #43–#46 and #48 from the gridlook-eh26 data audit
+  (`eeholmes/gridlook-eh26` `docs/audit-2026-11.md`). Branches on `origin`:
+  `main`, `fix/base64-fill-value` (keep it while d70-t#282 is open) and
+  `chore/deploy-node-24`.
 
 - **Downstream, as of 2026-09-19: six published viewers are builds of this `main`**
   (`b3c42b1`), made by `publish_viewer.py` in `ocean-icechunks/icechunks` (gobai-o2,
@@ -50,15 +55,25 @@ own document under `claude/` is a pointer, not a retelling.
   workaround. No issue has been filed for it. Those builds ran on Node 20.19.6, on a hub
   without Node 24.
 
-### Upstream proposals — both merged
+### Upstream proposals
 
-Both branches are pushed to the fork only, branched from `upstream/main`, and
-were opened as pull requests on `d70-t/gridlook`.
+Each branch is pushed to the fork only, branched from `upstream/main`, and
+opened as a pull request on `d70-t/gridlook`.
 
-| Branch                             | Upstream PR          | State                                                                                                                                               |
-| ---------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ~~`fix/colormap-swatch-base-url`~~ | `d70-t/gridlook#211` | **Merged upstream 2026-08-28**, and on `main` here via PR #11. The branch was deleted locally and on `origin` on 2026-09-16; nothing is left to do. |
-| `fix/codec-error-messages`         | `d70-t/gridlook#210` | **Merged upstream 2026-09-17.** Its files on `upstream/main` are identical to the fork's (checked 2026-11-18), so they merge cleanly in #27.        |
+| Branch                             | Upstream PR          | State                                                                                                                                                                                                                                      |
+| ---------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| ~~`fix/colormap-swatch-base-url`~~ | `d70-t/gridlook#211` | **Merged upstream 2026-08-28**, and on `main` here via PR #11. The branch was deleted locally and on `origin` on 2026-09-16; nothing is left to do.                                                                                        |
+| `fix/codec-error-messages`         | `d70-t/gridlook#210` | **Merged upstream 2026-09-17.** Its files on `upstream/main` are identical to the fork's (checked 2026-11-18), so they merge cleanly in #27.                                                                                               |
+| `fix/base64-fill-value`            | `d70-t/gridlook#282` | **Open**, for issue d70-t#281 (fork #43). Decodes xarray's base64 float `_FillValue` on Zarr v3. Also merged into the fork as PR #50 (same commit `dd783a4`), so `eeholmes.github.io/gridlook` shows the fix next to `gridlook.pages.dev`. |
+
+**Also filed upstream, no PR yet:** d70-t#283 (fork #44), on Zarr v3
+`fill_value` being used as a mask. Its example is the UpperDyn Morlenn flag
+variables (`fill_value` 0, no `_FillValue`, flag 0 means "good"). It asks the
+maintainers how to tell v2 from v3, because zarrita's `Array` does not expose
+the format. **The audit's CAREHeat `category` example does not hold up:** its
+`_FillValue` is base64 NaN and land is NaN in the data, so `getFillValue`
+returns NaN and does not mask category 0. The blank zeros seen in the browser
+have some other cause, not yet found.
 
 The **byte-identical rule** is retired in #37: those files are upstream-owned now.
 
@@ -209,7 +224,8 @@ gone; the PR body describes it well enough to rebuild.
 
 ## How to resume
 
-Nothing is in flight. The shortlist, most-ready first:
+In flight: d70-t#282 awaits review, and d70-t#283 awaits the maintainers'
+answer. The shortlist, most-ready first:
 
 1. **#20** — choose a default variable that is neither flag-valued nor
    string-valued, using metadata only.

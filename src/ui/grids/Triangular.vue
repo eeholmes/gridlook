@@ -10,6 +10,11 @@ import { useIrregularStreamlines } from "./composables/useIrregularStreamlines.t
 import { useScalarFieldCache } from "./composables/useScalarFieldCache.ts";
 import { useSharedGridLogic } from "./composables/useSharedGridLogic.ts";
 
+import {
+  applyFlagMaskInPlace,
+  buildFlagSelection,
+  findFlagMask,
+} from "@/lib/data/ancillaryMask.ts";
 import { buildDimensionRangesAndIndices } from "@/lib/data/dimensionHandling.ts";
 import {
   getTriangularMesh,
@@ -330,6 +335,37 @@ function fetchVariableData(selection: (number | null | zarr.Slice)[]) {
   });
 }
 
+// Hide values at dry and land locations when the variable names a CF status flag for them.
+async function applyAncillaryFlagMask(
+  datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
+  dimensionNames: string[],
+  indices: (number | null | zarr.Slice)[],
+  data: Float32Array<ArrayBufferLike>
+) {
+  const mask = findFlagMask(datavar.attrs, props.datasources!);
+  if (!mask) {
+    return;
+  }
+  const flagDimensions = await ZarrDataManager.getDimensionNames(
+    props.datasources!,
+    mask.flagVariable
+  );
+  const selection = buildFlagSelection(dimensionNames, indices, flagDimensions);
+  if (!selection) {
+    return;
+  }
+  const flags = await getGridVariableData({
+    source: ZarrDataManager.getDatasetSource(
+      props.datasources!,
+      mask.flagVariable
+    ),
+    variable: mask.flagVariable,
+    format: props.datasources!.zarr_format,
+    selection,
+  });
+  applyFlagMaskInPlace(data, flags, mask.maskedValues);
+}
+
 // eslint-disable-next-line max-lines-per-function
 async function fetchAndRenderData(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
@@ -340,6 +376,7 @@ async function fetchAndRenderData(
     await buildDimensionConfig(datavar);
   const variableData = await fetchVariableData(indices);
   const plotData = castDataVarToFloat32(variableData);
+  await applyAncillaryFlagMask(datavar, dimensionNames, indices, plotData);
   if (!isCurrent()) {
     return;
   }

@@ -190,7 +190,10 @@ function getOptionLabel(varname: string): string {
           </option>
         </select>
       </div>
-      <div :key="`${model}-${transformMode}`" class="has-text-right">
+      <div
+        :key="`${model}@${store.selectedLevel}-${transformMode}`"
+        class="has-text-right"
+      >
         <span v-word-break>
           {{ currentVarLabel }}
         </span>

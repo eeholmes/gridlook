@@ -1,6 +1,14 @@
 import proj4 from "proj4";
 import * as zarr from "zarrita";
 
+import {
+  createCrsInverse,
+  projectGridToLonLat,
+  type TProjectedGridCoordinates,
+} from "./crsInverse.ts";
+import { expandLonMajorCells } from "./irregularGridHelpers.ts";
+import { currentLevel } from "./levels.ts";
+import { getProjectedGrid } from "./projectedGridCache.ts";
 import { isTimeCoordinate } from "./timeHandling.ts";
 import { VALUE_TRANSFORMS } from "./valueTransform.ts";
 import {
@@ -10,7 +18,11 @@ import {
 } from "./variableDecoding.ts";
 import { ZarrDataManager } from "./ZarrDataManager.ts";
 
-import { type TSources } from "@/lib/types/GlobeTypes.ts";
+import {
+  projectCurvilinearGrid,
+  registerReusableCoordinates,
+} from "@/lib/grids/curvilinearWorkerClient.ts";
+import type { TDatasetSource, TSources } from "@/lib/types/GlobeTypes.ts";
 
 const WGS84 = "EPSG:4326";
 
@@ -53,6 +65,7 @@ export const DEFAULT_ANCHOR_CRS = "+proj=aeqd +lat_0=0 +lon_0=0 +datum=WGS84";
 const CrsWktAttributeName = {
   CRS_WKT: "crs_wkt",
   PROJ4_PARAMS: "proj4_params",
+  PROJ_PARAMS: "proj_params",
   SPATIAL_REF: "spatial_ref",
   PROJECTION: "projection",
 } as const;
@@ -151,6 +164,7 @@ function getWktFromAttrs(attrs: zarr.Attributes) {
   return (
     getStringAttribute(attrs, CrsWktAttributeName.CRS_WKT) ??
     getStringAttribute(attrs, CrsWktAttributeName.PROJ4_PARAMS) ??
+    getStringAttribute(attrs, CrsWktAttributeName.PROJ_PARAMS) ??
     getStringAttribute(attrs, CrsWktAttributeName.SPATIAL_REF) ??
     getStringAttribute(attrs, CrsWktAttributeName.PROJECTION)
   );
@@ -287,34 +301,81 @@ function createFloat32Chunk(
   return { data, shape, stride };
 }
 
+function toLonLatChunks(
+  { latitudes, longitudes }: TProjectedGridCoordinates,
+  shape: number[]
+) {
+  return {
+    latitudes: createFloat32Chunk(latitudes, shape),
+    longitudes: createFloat32Chunk(longitudes, shape),
+  };
+}
+
+/** lon/lat of every (y[j], x[i]) cell centre, on the calling thread. */
 export function projectXYGridToLonLat(
   x: Float32Array,
   y: Float32Array,
   crsWkt: string | null
 ) {
-  const shape = [y.length, x.length];
-  const longitudes = new Float32Array(x.length * y.length);
-  const latitudes = new Float32Array(x.length * y.length);
-  const transformer = crsWkt ? proj4(crsWkt, WGS84) : null;
+  return toLonLatChunks(projectGridToLonLat(x, y, crsWkt), [
+    y.length,
+    x.length,
+  ]);
+}
 
-  for (let j = 0; j < y.length; j++) {
-    for (let i = 0; i < x.length; i++) {
-      const index = j * x.length + i;
-      if (transformer) {
-        const [lon, lat] = transformer.forward([x[i], y[j]]);
-        longitudes[index] = lon;
-        latitudes[index] = lat;
-      } else {
-        longitudes[index] = x[i];
-        latitudes[index] = y[j];
-      }
-    }
-  }
+/**
+ * A key naming the grid of `x` and `y` within the dataset: the level's
+ * store and group, the axis arrays' paths, shapes and ends, and the CRS. Two
+ * levels or windows with the same key project to the same lon/lat.
+ */
+function projectedGridKey(
+  grid: TDatasetSource,
+  xPath: string,
+  yPath: string,
+  x: Float32Array,
+  y: Float32Array,
+  crsWkt: string | null
+) {
+  return JSON.stringify([
+    grid.store,
+    grid.dataset,
+    xPath,
+    yPath,
+    x.length,
+    y.length,
+    x[0],
+    x[x.length - 1],
+    y[0],
+    y[y.length - 1],
+    crsWkt,
+  ]);
+}
 
-  return {
-    latitudes: createFloat32Chunk(latitudes, shape),
-    longitudes: createFloat32Chunk(longitudes, shape),
-  };
+// lon/lat of the cell centres of a level, projected in the curvilinear
+// worker and cached per level: switching back to a level, stepping in time
+// or changing the variable never projects again, and the hover index built
+// on the cached arrays is kept with them.
+async function projectXYGridToLonLatCached(
+  datasources: TSources,
+  grid: TDatasetSource,
+  xPath: string,
+  yPath: string,
+  x: Float32Array,
+  y: Float32Array,
+  crsWkt: string | null
+) {
+  const coordinates = await getProjectedGrid(
+    datasources.levels,
+    projectedGridKey(grid, xPath, yPath, x, y, crsWkt),
+    x.length * y.length,
+    () => projectCurvilinearGrid(x, y, crsWkt)
+  );
+  registerReusableCoordinates(
+    datasources.levels,
+    coordinates.latitudes,
+    coordinates.longitudes
+  );
+  return coordinates;
 }
 
 // Attributes of each dimension's coordinate variable.
@@ -323,7 +384,7 @@ async function getDimensionCoordinateAttrs(
   variable: string,
   dimensions: string[]
 ) {
-  const level = datasources.levels[0];
+  const level = currentLevel(datasources);
   return await Promise.all(
     dimensions.map(async (name): Promise<zarr.Attributes> => {
       const path = ZarrDataManager.resolveVariablePath(variable, name);
@@ -445,7 +506,7 @@ export async function loadGridAxes(
   variable: string,
   dimensions: string[]
 ) {
-  const level = datasources.levels[0];
+  const level = currentLevel(datasources);
   const [y, x] = await Promise.all(
     dimensions.slice(-2).map(async (name) => {
       const path = ZarrDataManager.resolveVariablePath(variable, name);
@@ -479,6 +540,9 @@ export async function getProjectedXYLonLatData(
   datasources: TSources | undefined,
   dimensionNames = datavar.dimensionNames ?? []
 ) {
+  // The level is read before the awaits: a level switch meanwhile mutates
+  // `selectedLevel`, and the axes loaded here belong to this level.
+  const { grid } = currentLevel(datasources!);
   const names = await findProjectedXYNames(
     datasources!,
     variable,
@@ -492,19 +556,30 @@ export async function getProjectedXYLonLatData(
     loadGridAxes(datasources!, variable, [yName, xName]),
     getCRSWkt(datasources!, variable),
   ]);
-  return gridAxesToLonLatData(x, y, yName, xName, crsWkt);
+  return gridAxesToLonLatData(
+    toLonLatChunks(
+      await projectXYGridToLonLatCached(
+        datasources!,
+        grid,
+        ZarrDataManager.resolveVariablePath(variable, xName),
+        ZarrDataManager.resolveVariablePath(variable, yName),
+        x,
+        y,
+        crsWkt
+      ),
+      [y.length, x.length]
+    ),
+    yName,
+    xName
+  );
 }
 
-// One lat/lon pair per cell of a (y, x) grid with 1-D axes, reprojected
-// with the CRS (or taken as-is without one).
+// One lat/lon pair per cell of a (y, x) grid with 1-D axes.
 function gridAxesToLonLatData(
-  x: Float32Array,
-  y: Float32Array,
+  { latitudes, longitudes }: ReturnType<typeof toLonLatChunks>,
   yName: string,
-  xName: string,
-  crsWkt: string | null
+  xName: string
 ) {
-  const { latitudes, longitudes } = projectXYGridToLonLat(x, y, crsWkt);
   const geographicDimensionNames = [yName, xName];
 
   return {
@@ -560,6 +635,18 @@ export function isLongitudeName(name: string) {
     variableName === "lon" ||
     variableName === "longitude" ||
     variableName === "rlon"
+  );
+}
+
+/**
+ * Dimensions ending in (lon, lat): CF recommends latitude before longitude
+ * (T, Z, Y, X, https://cfconventions.org/cf-conventions/cf-conventions.html#dimensions).
+ */
+export function hasTrailingLonLatDimensions(dimensions: string[]) {
+  return (
+    dimensions.length >= 2 &&
+    isLongitudeName(dimensions.at(-2)!) &&
+    isLatitudeName(dimensions.at(-1)!)
   );
 }
 
@@ -730,7 +817,7 @@ function findLatLonNames(
   // Latitude:  rlat > lat > latitude  > anything else
   if (!latitudeName || !longitudeName) {
     ({ latitudeName, longitudeName } = refineLatLonFromSources(
-      datasources.levels[0].datasources,
+      currentLevel(datasources).datasources,
       variable,
       latitudeName,
       longitudeName
@@ -749,7 +836,7 @@ async function fetchLatLonVariables(
   longitudeName: string,
   variable: string
 ) {
-  const gridsource = datasources.levels[0].grid;
+  const gridsource = currentLevel(datasources).grid;
 
   const [latitudesVar, longitudesVar] = await Promise.all([
     ZarrDataManager.getVariableInfo(
@@ -770,14 +857,9 @@ function projectXYPointsToLonLat(
   y: Float32Array,
   crsWkt: string
 ) {
-  const transformer = proj4(crsWkt, WGS84);
   const latitudes = new Float32Array(x.length);
   const longitudes = new Float32Array(x.length);
-  for (let i = 0; i < x.length; i++) {
-    const [lon, lat] = transformer.forward([x[i], y[i]]);
-    longitudes[i] = lon;
-    latitudes[i] = lat;
-  }
+  createCrsInverse(crsWkt).points(x, y, longitudes, latitudes);
   return { latitudes, longitudes };
 }
 
@@ -956,7 +1038,11 @@ async function getReprojectedAxesLonLatData(
     return null;
   }
   const { x, y } = await loadGridAxes(datasources, variable, [yName, xName]);
-  return gridAxesToLonLatData(x, y, yName, xName, crsWkt);
+  return gridAxesToLonLatData(
+    projectXYGridToLonLat(x, y, crsWkt),
+    yName,
+    xName
+  );
 }
 
 type TLatLonData = Awaited<ReturnType<typeof getLatLonData>>;
@@ -1011,6 +1097,40 @@ async function getLatLonOrReprojectedAxesData(
   return coordinates;
 }
 
+// 1-D lat/lon of data stored with longitude before latitude, e.g.
+// (time, lon, lat): one pair per cell in the order of the data.
+function toLonMajorCells(coordinates: TLatLonData, dimensions: string[]) {
+  const [latitudeDimension] = coordinates.latitudesAttrs.dimensionNames ?? [];
+  const [longitudeDimension] =
+    coordinates.longitudesAttrs?.dimensionNames ?? [];
+  const latitudeIndex = dimensions.indexOf(latitudeDimension);
+  const longitudeIndex = dimensions.indexOf(longitudeDimension);
+  if (
+    coordinates.latitudes.shape.length !== 1 ||
+    coordinates.longitudes?.shape.length !== 1 ||
+    latitudeIndex === -1 ||
+    longitudeIndex === -1 ||
+    longitudeIndex > latitudeIndex
+  ) {
+    return coordinates;
+  }
+  const { latitudes, longitudes } = expandLonMajorCells(
+    castDataVarToFloat32(coordinates.latitudes.data),
+    castDataVarToFloat32(coordinates.longitudes.data)
+  );
+  const shape = [
+    coordinates.longitudes.shape[0],
+    coordinates.latitudes.shape[0],
+  ];
+  const dimensionNames = [longitudeDimension, latitudeDimension];
+  return {
+    latitudesAttrs: { ...coordinates.latitudesAttrs, dimensionNames },
+    latitudes: createFloat32Chunk(latitudes, shape),
+    longitudesAttrs: { ...coordinates.longitudesAttrs, dimensionNames },
+    longitudes: createFloat32Chunk(longitudes, shape),
+  };
+}
+
 /**
  * Lat/lon for the irregular grids: like getLatLonData, but grids with a CRS
  * and only 1-D axes get one reprojected lat/lon pair per cell. Grid detection
@@ -1023,10 +1143,11 @@ export async function getIrregularLatLonData(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
   datasources: TSources | undefined
 ) {
-  const [coordinates, dimensions] = await Promise.all([
+  const [axesOrCells, dimensions] = await Promise.all([
     getLatLonOrReprojectedAxesData(variable, datavar, datasources),
     ZarrDataManager.getDimensionNames(datasources!, variable),
   ]);
+  const coordinates = toLonMajorCells(axesOrCells, dimensions);
   const timeDimensions = await findCoordinateTimeDimensions(
     datasources!,
     variable,

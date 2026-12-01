@@ -11,6 +11,7 @@ import ColormapControls from "./controls/ColormapControls.vue";
 import DataInput from "./controls/DataInput.vue";
 import DimensionControl from "./controls/DimensionControl.vue";
 import LayerPanel from "./controls/LayerPanel.vue";
+import LevelSelector from "./controls/LevelSelector.vue";
 import PopupDialog from "./controls/PopupDialog.vue";
 import ProjectionControls from "./controls/ProjectionControls.vue";
 import TransformControls from "./controls/TransformControls.vue";
@@ -18,6 +19,7 @@ import VariableSelector from "./controls/VariableSelector.vue";
 
 // Import control components
 import type { T_GRID_TYPES } from "@/lib/data/gridTypeDetector.ts";
+import { hasLevels, isSameVariable } from "@/lib/data/levels.ts";
 import {
   toValueTransform,
   valueTransformScaleLabel,
@@ -100,6 +102,19 @@ const {
 const menuCollapsed: Ref<boolean> = ref(false);
 const mobileMenuCollapsed: Ref<boolean> = ref(true);
 const isMobileView: Ref<boolean> = ref(false);
+
+// only a variable with levels can share one colour range across them
+const hasLevelRange = computed(() => {
+  const levels = props.modelInfo?.levels;
+  return (
+    !!levels && levels.length > 1 && hasLevels(levels, varnameSelector.value)
+  );
+});
+
+const showRangeOrigin = computed(
+  () =>
+    pickedBoundsMode.value === BOUND_MODES.DATA && !!varinfo.value?.rangeOrigin
+);
 
 const dataBounds = computed(() => {
   return varinfo.value?.bounds ?? {};
@@ -195,7 +210,14 @@ watch(
       store.streamlineMagnitudeDisplayed && store.streamlineMagnitudeDerivable,
   ],
   ([variable, magnitudeDisplayed], [previousVariable]) => {
-    if (variable === previousVariable) {
+    // A level switch renames the variable, but keeps it.
+    if (
+      isSameVariable(
+        props.modelInfo?.levels ?? [],
+        previousVariable as string,
+        variable as string
+      )
+    ) {
       updateMagnitudeBounds(magnitudeDisplayed);
       return;
     }
@@ -411,6 +433,10 @@ defineExpose({
           <TransformControls
             @transform-user-selected="onTransformUserSelected"
           />
+          <LevelSelector
+            v-if="modelInfo?.levels && modelInfo.levels.length > 1"
+            :levels="modelInfo.levels"
+          />
           <DimensionControl />
         </CollapsibleCard>
 
@@ -426,14 +452,41 @@ defineExpose({
             @update:picked-bounds-mode="
               onPickedBoundsModeChange($event as TBoundModes)
             "
-          />
+          >
+            <button
+              v-if="hasLevelRange"
+              type="button"
+              class="button is-small"
+              :class="{ 'is-info': store.sharesLevelRange() }"
+              :aria-pressed="store.sharesLevelRange()"
+              :title="
+                store.sharesLevelRange()
+                  ? 'Range and histogram of the coarsest level, for all levels'
+                  : 'Each level takes its own data range (sums such as counts grow with the cell size)'
+              "
+              @click="store.setLevelRangeShared(!store.sharesLevelRange())"
+            >
+              <span class="icon">
+                <i
+                  class="fa-solid"
+                  :class="store.sharesLevelRange() ? 'fa-lock' : 'fa-lock-open'"
+                  aria-hidden="true"
+                ></i>
+              </span>
+              <span>Same for all levels</span>
+            </button>
+          </BoundsControls>
           <ColormapControls
             v-if="modelInfo"
             :model-info="modelInfo"
             :data-bounds="dataBounds"
             @colormap-user-selected="userHasSelectedColormap = true"
             @force-user-bounds="pickedBoundsMode = BOUND_MODES.USER"
-          />
+          >
+            <p v-if="showRangeOrigin" class="is-size-7 has-text-grey mb-1">
+              Range and histogram: {{ varinfo?.rangeOrigin }}
+            </p>
+          </ColormapControls>
         </CollapsibleCard>
         <CollapsibleCard title="Projections">
           <ProjectionControls />

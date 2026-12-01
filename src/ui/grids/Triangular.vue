@@ -11,6 +11,7 @@ import { useScalarFieldCache } from "./composables/useScalarFieldCache.ts";
 import { useSharedGridLogic } from "./composables/useSharedGridLogic.ts";
 
 import { buildDimensionRangesAndIndices } from "@/lib/data/dimensionHandling.ts";
+import { currentLevel } from "@/lib/data/levels.ts";
 import {
   getTriangularMesh,
   loadTriangularMesh,
@@ -148,7 +149,9 @@ const colormapMaterial = computed(() => {
   return material;
 });
 
-const gridsource = computed(() => props.datasources?.levels[0].grid);
+const gridsource = computed(() =>
+  props.datasources ? currentLevel(props.datasources).grid : undefined
+);
 
 const { datasourceUpdate } = useGridDataLoader({
   getDatasources: () => props.datasources,
@@ -333,11 +336,14 @@ function fetchVariableData(selection: (number | null | zarr.Slice)[]) {
 // eslint-disable-next-line max-lines-per-function
 async function fetchAndRenderData(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
-  isCurrent: () => boolean
+  isCurrent: () => boolean,
+  stageDisplay: boolean
 ) {
-  const deferDisplay = store.isStreamlineLayerEnabled();
+  const deferDisplay = store.isStreamlineLayerEnabled() || stageDisplay;
   const { dimensionRanges, indices, dimensionNames } =
     await buildDimensionConfig(datavar);
+  store.requestedDimRanges = dimensionRanges;
+  store.requestedSpatialRanges = null;
   const variableData = await fetchVariableData(indices);
   const plotData = castDataVarToFloat32(variableData);
   if (!isCurrent()) {

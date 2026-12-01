@@ -81,8 +81,19 @@ const VECTOR_PAIR_NAMES = [
 const DEGREES_TO_RADIANS = Math.PI / 180;
 const RADIANS_TO_DEGREES = 180 / Math.PI;
 
+const EARTH_RADIUS_KM = 6_371;
+const KM_PER_DEGREE = EARTH_RADIUS_KM * DEGREES_TO_RADIANS;
+
+const GLOBAL_VISUAL_DEGREES_PER_SECOND = 12;
+
 const NATIVE_INTERPOLATION_SAMPLE_COUNT = 4;
 const FIELD_BUILD_TIME_SLICE_MS = 8;
+// About four times the cells of the one-degree global field.
+const MAX_REGULAR_FIELD_CELLS = 512 * 512;
+// A regional grid point farther from its nearest sample than this many times
+// that sample's spacing to its neighbours is outside the data (e.g. on land)
+// and left empty.
+const LOCAL_EXTRAPOLATION_FACTOR = 2;
 
 export function getVariableGroup(name: string) {
   const slashIndex = name.lastIndexOf("/");
@@ -299,8 +310,8 @@ function finiteBounds(values: Float32Array) {
   };
 }
 
-function regularAxis(minimum: number, maximum: number) {
-  const count = Math.max(2, Math.ceil(maximum - minimum) + 1);
+function regularAxis(minimum: number, maximum: number, step = 1) {
+  const count = Math.max(2, Math.ceil((maximum - minimum) / step) + 1);
 
   return Float32Array.from(
     { length: count },
@@ -308,8 +319,7 @@ function regularAxis(minimum: number, maximum: number) {
   );
 }
 
-function interpolationRadiusKm(
-  sampleCount: number,
+function boundingAreaKm2(
   latitudeMin: number,
   latitudeMax: number,
   longitudeMin: number,
@@ -323,10 +333,72 @@ function interpolationRadiusKm(
       Math.sin(latitudeMin * DEGREES_TO_RADIANS)
   );
 
-  const areaKm2 = 6_371 ** 2 * longitudeSpan * latitudeFactor;
-  const typicalSpacing = Math.sqrt(areaKm2 / sampleCount);
+  return EARTH_RADIUS_KM ** 2 * longitudeSpan * latitudeFactor;
+}
 
-  return clamp(typicalSpacing * 4, 200, 1_500);
+export type TRegularFieldResolution = {
+  latitudeStep: number;
+  longitudeStep: number;
+  interpolationRadiusKm: number;
+};
+
+/**
+ * Resolution of the regular grid that unstructured samples are resampled
+ * onto. Global fields keep a one-degree grid. Regional fields follow the
+ * typical sample spacing so that dense coastal meshes are not averaged onto a
+ * handful of points, with the cell count capped to bound the build time.
+ */
+export function regularFieldResolution(
+  sampleCount: number,
+  latitudeMin: number,
+  latitudeMax: number,
+  longitudeMin: number,
+  longitudeMax: number,
+  isGlobal: boolean
+): TRegularFieldResolution {
+  const typicalSpacingKm = Math.sqrt(
+    boundingAreaKm2(latitudeMin, latitudeMax, longitudeMin, longitudeMax) /
+      Math.max(1, sampleCount)
+  );
+
+  if (isGlobal) {
+    return {
+      latitudeStep: 1,
+      longitudeStep: 1,
+      interpolationRadiusKm: clamp(typicalSpacingKm * 4, 200, 1_500),
+    };
+  }
+
+  const latitudeSpan = Math.max(latitudeMax - latitudeMin, Number.EPSILON);
+  const longitudeSpan = Math.max(longitudeMax - longitudeMin, Number.EPSILON);
+  const longitudeScale = Math.max(
+    Math.cos(((latitudeMin + latitudeMax) / 2) * DEGREES_TO_RADIANS),
+    0.1
+  );
+
+  let latitudeStep = Math.min(1, typicalSpacingKm / KM_PER_DEGREE);
+  let longitudeStep = Math.min(1, latitudeStep / longitudeScale);
+  const cellCount =
+    (latitudeSpan * longitudeSpan) / (latitudeStep * longitudeStep);
+
+  if (cellCount > MAX_REGULAR_FIELD_CELLS) {
+    const scale = Math.sqrt(cellCount / MAX_REGULAR_FIELD_CELLS);
+    latitudeStep *= scale;
+    longitudeStep *= scale;
+  }
+
+  const gridSpacingKm = latitudeStep * KM_PER_DEGREE;
+
+  return {
+    latitudeStep,
+    longitudeStep,
+    // Only bounds the neighbour search: whether a grid point is close enough
+    // to the data is decided by the local sample spacing (see sampleIndexed).
+    interpolationRadiusKm: Math.min(
+      Math.max(typicalSpacingKm * 4, gridSpacingKm * 8),
+      1_500
+    ),
+  };
 }
 
 function filterFiniteVectorSamples(
@@ -446,6 +518,28 @@ function positionInField(
   };
 }
 
+/**
+ * Degrees per second a particle at the reference speed moves: 12 on a global
+ * field, scaled down with the extent of a regional one so that its paths
+ * resolve the flow instead of jumping across the domain in a few steps.
+ */
+function visualDegreesPerSecond(field: TStreamlineVectorField) {
+  const longitudeSpan = field.isGlobal
+    ? 360
+    : field.longitudeMax - field.longitudeMin;
+  const latitudeScale = Math.cos(
+    ((field.latitudeMin + field.latitudeMax) / 2) * DEGREES_TO_RADIANS
+  );
+  const extent = Math.min(
+    180,
+    Math.max(
+      field.latitudeMax - field.latitudeMin,
+      longitudeSpan * latitudeScale
+    )
+  );
+  return (GLOBAL_VISUAL_DEGREES_PER_SECOND * extent) / 180;
+}
+
 function vectorDerivative(
   field: TStreamlineVectorField,
   point: TUnitVector
@@ -488,7 +582,7 @@ function vectorDerivative(
     z: cosLatitude,
   };
 
-  const visualScale = 12 / field.referenceSpeed;
+  const visualScale = visualDegreesPerSecond(field) / field.referenceSpeed;
   const derivativeScale = visualScale * DEGREES_TO_RADIANS;
 
   return {
@@ -791,8 +885,9 @@ export class IrregularVectorField implements TStreamlineVectorField {
   private readonly uData: Float32Array;
   private readonly vData: Float32Array;
 
-  private readonly interpolationRadiusKm: number;
+  private readonly resolution: TRegularFieldResolution;
 
+  // eslint-disable-next-line max-lines-per-function
   private constructor(
     latitudes: Float32Array,
     longitudes: Float32Array,
@@ -839,12 +934,13 @@ export class IrregularVectorField implements TStreamlineVectorField {
 
     this.isGlobal = this.longitudeMax - this.longitudeMin > 300;
 
-    this.interpolationRadiusKm = interpolationRadiusKm(
+    this.resolution = regularFieldResolution(
       this.latitudes.length,
       this.latitudeMin,
       this.latitudeMax,
       this.longitudeMin,
-      this.longitudeMax
+      this.longitudeMax,
+      this.isGlobal
     );
 
     this.referenceSpeed = calculateReferenceSpeed(this.uData, this.vData);
@@ -884,13 +980,85 @@ export class IrregularVectorField implements TStreamlineVectorField {
   }
 
   private candidateSampleIds(latitude: number, longitude: number) {
+    if (!this.isGlobal) {
+      return this.nearbySampleIds(latitude, longitude);
+    }
     return around(
       this.index,
       longitude,
       clamp(latitude, -90, 90),
       NATIVE_INTERPOLATION_SAMPLE_COUNT,
-      this.interpolationRadiusKm
+      this.resolution.interpolationRadiusKm
     );
+  }
+
+  /**
+   * Samples near a point of a regional field, from box searches that grow
+   * from the grid spacing until they hold enough samples within their
+   * half-width (so the nearest ones are among them) or reach the
+   * interpolation radius. Unlike a geographic k-nearest search, this stays
+   * cheap for the many grid points on land around a dense coastal mesh.
+   */
+  private nearbySampleIds(latitude: number, longitude: number) {
+    const radiusKm = this.resolution.interpolationRadiusKm;
+    const longitudeScale = Math.max(
+      Math.cos(latitude * DEGREES_TO_RADIANS),
+      0.01
+    );
+    let halfWidthKm = Math.min(
+      this.resolution.latitudeStep * KM_PER_DEGREE,
+      radiusKm
+    );
+    for (;;) {
+      const latitudeHalfWidth = halfWidthKm / KM_PER_DEGREE;
+      const longitudeHalfWidth = latitudeHalfWidth / longitudeScale;
+      const sampleIds = this.index.range(
+        longitude - longitudeHalfWidth,
+        latitude - latitudeHalfWidth,
+        longitude + longitudeHalfWidth,
+        latitude + latitudeHalfWidth
+      );
+      const withinHalfWidth = sampleIds.filter(
+        (sampleId) =>
+          distance(
+            longitude,
+            latitude,
+            this.longitudes[sampleId],
+            this.latitudes[sampleId]
+          ) <= halfWidthKm
+      );
+      if (
+        withinHalfWidth.length >= NATIVE_INTERPOLATION_SAMPLE_COUNT ||
+        halfWidthKm >= radiusKm
+      ) {
+        return withinHalfWidth;
+      }
+      halfWidthKm = Math.min(halfWidthKm * 2, radiusKm);
+    }
+  }
+
+  /**
+   * Whether the nearest sample is far away compared with the spacing of the
+   * samples around it, as for a point on an island or on land next to a dense
+   * coastal mesh.
+   */
+  private isOutsideSamples(
+    candidates: { sampleId: number; separation: number }[]
+  ) {
+    const [nearest, ...others] = candidates;
+    let localSpacing = Infinity;
+    for (const { sampleId } of others) {
+      const spacing = distance(
+        this.longitudes[nearest.sampleId],
+        this.latitudes[nearest.sampleId],
+        this.longitudes[sampleId],
+        this.latitudes[sampleId]
+      );
+      if (spacing > 0) {
+        localSpacing = Math.min(localSpacing, spacing);
+      }
+    }
+    return nearest.separation > localSpacing * LOCAL_EXTRAPOLATION_FACTOR;
   }
 
   // eslint-disable-next-line max-lines-per-function
@@ -924,12 +1092,15 @@ export class IrregularVectorField implements TStreamlineVectorField {
       .filter(
         ({ separation }) =>
           Number.isFinite(separation) &&
-          separation <= this.interpolationRadiusKm
+          separation <= this.resolution.interpolationRadiusKm
       )
       .sort((a, b) => a.separation - b.separation)
       .slice(0, NATIVE_INTERPOLATION_SAMPLE_COUNT);
 
-    if (candidates.length === 0) {
+    if (
+      candidates.length === 0 ||
+      (!this.isGlobal && this.isOutsideSamples(candidates))
+    ) {
       return undefined;
     }
 
@@ -975,11 +1146,16 @@ export class IrregularVectorField implements TStreamlineVectorField {
   private async createRegularField(options: TVectorFieldBuildOptions) {
     // Longitude wrapping also applies to regional grids crossing the date
     // line; it does not mean that the field covers every latitude.
-    const latitudes = regularAxis(this.latitudeMin, this.latitudeMax);
+    const { latitudeStep, longitudeStep } = this.resolution;
+    const latitudes = regularAxis(
+      this.latitudeMin,
+      this.latitudeMax,
+      latitudeStep
+    );
 
     const longitudes = this.isGlobal
       ? Float32Array.from({ length: 360 }, (_, index) => index - 180)
-      : regularAxis(this.longitudeMin, this.longitudeMax);
+      : regularAxis(this.longitudeMin, this.longitudeMax, longitudeStep);
 
     const uData = new Float32Array(latitudes.length * longitudes.length);
     const vData = new Float32Array(uData.length);

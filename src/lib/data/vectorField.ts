@@ -84,6 +84,8 @@ const RADIANS_TO_DEGREES = 180 / Math.PI;
 const EARTH_RADIUS_KM = 6_371;
 const KM_PER_DEGREE = EARTH_RADIUS_KM * DEGREES_TO_RADIANS;
 
+const GLOBAL_VISUAL_DEGREES_PER_SECOND = 12;
+
 const NATIVE_INTERPOLATION_SAMPLE_COUNT = 4;
 const FIELD_BUILD_TIME_SLICE_MS = 8;
 // About four times the cells of the one-degree global field.
@@ -516,6 +518,28 @@ function positionInField(
   };
 }
 
+/**
+ * Degrees per second a particle at the reference speed moves: 12 on a global
+ * field, scaled down with the extent of a regional one so that its paths
+ * resolve the flow instead of jumping across the domain in a few steps.
+ */
+function visualDegreesPerSecond(field: TStreamlineVectorField) {
+  const longitudeSpan = field.isGlobal
+    ? 360
+    : field.longitudeMax - field.longitudeMin;
+  const latitudeScale = Math.cos(
+    ((field.latitudeMin + field.latitudeMax) / 2) * DEGREES_TO_RADIANS
+  );
+  const extent = Math.min(
+    180,
+    Math.max(
+      field.latitudeMax - field.latitudeMin,
+      longitudeSpan * latitudeScale
+    )
+  );
+  return (GLOBAL_VISUAL_DEGREES_PER_SECOND * extent) / 180;
+}
+
 function vectorDerivative(
   field: TStreamlineVectorField,
   point: TUnitVector
@@ -558,7 +582,7 @@ function vectorDerivative(
     z: cosLatitude,
   };
 
-  const visualScale = 12 / field.referenceSpeed;
+  const visualScale = visualDegreesPerSecond(field) / field.referenceSpeed;
   const derivativeScale = visualScale * DEGREES_TO_RADIANS;
 
   return {

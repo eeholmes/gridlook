@@ -359,7 +359,7 @@ describe("RegularVectorField regional coordinates", () => {
       new Float32Array(6).fill(0)
     );
 
-    const next = field.advance(0, 179.9, 0.025);
+    const next = field.advance(0, 179.99, 0.025);
     expect(next?.longitude).toBeGreaterThan(180);
     expect(field.sample(0, -179)?.u).toBe(10);
     expect(
@@ -498,5 +498,30 @@ describe("IrregularVectorField on a dense regional mesh", () => {
 
     expect(field.sample(0.5, 0.5)).toBeUndefined();
     expect(field.sample(0.5, 0.3)?.u).toBeCloseTo(1);
+  });
+});
+
+describe("vector-field advection step", () => {
+  it("moves 12 degrees per second at the reference speed on a global field", () => {
+    const field = new RegularVectorField(
+      new Float32Array([-10, 10]),
+      new Float32Array([-180, -60, 60]),
+      new Float32Array(6).fill(1),
+      new Float32Array(6).fill(0)
+    );
+
+    expect(field.advance(0, 0, 0.025)?.longitude).toBeCloseTo(0.3, 3);
+  });
+
+  it("scales the step with the extent of a regional field", () => {
+    // A 1.8 x 1.8 degree domain on the equator: 1/100 of the global step.
+    const field = new RegularVectorField(
+      new Float32Array([-0.9, 0.9]),
+      new Float32Array([-0.9, 0.9]),
+      new Float32Array(4).fill(1),
+      new Float32Array(4).fill(0)
+    );
+
+    expect(field.advance(0, 0, 0.025)?.longitude).toBeCloseTo(0.003, 5);
   });
 });

@@ -50,7 +50,7 @@ import {
 import { makeInvertableGpuMeshMaterial } from "@/lib/shaders/gridShaders.ts";
 import type { TDimensionRange, TSources } from "@/lib/types/GlobeTypes.ts";
 import { useUrlParameterStore } from "@/store/paramStore.ts";
-import { useGlobeControlStore } from "@/store/store.ts";
+import { BUILTIN_LAYER_IDS, useGlobeControlStore } from "@/store/store.ts";
 import { useLog } from "@/ui/common/useLog.ts";
 
 const props = defineProps<{ datasources?: TSources }>();
@@ -207,7 +207,9 @@ function updateDataBatch(batch: TGridDataValueBatch) {
   if (!mesh) {
     throw new Error(`Missing triangular mesh batch ${batch.batchIndex}.`);
   }
-  mesh.visible = true;
+  mesh.visible =
+    store.layerStack.find((layer) => layer.id === BUILTIN_LAYER_IDS.GRID)
+      ?.visible ?? true;
   const dataAttribute = mesh.geometry.getAttribute("data_value");
   if (dataAttribute) {
     if (dataAttribute.count !== batch.dataValues.length) {
@@ -352,9 +354,13 @@ async function applyAncillaryFlagMask(
     varnameSelector.value
   );
   for (const flagVariable of getAncillaryVariableNames(datavar.attrs)) {
+    const flagPath = ZarrDataManager.resolveVariablePath(
+      varnameSelector.value,
+      flagVariable
+    );
     const flagArray = await ZarrDataManager.getVariableInfo(
       source,
-      ZarrDataManager.resolveVariablePath(varnameSelector.value, flagVariable),
+      flagPath,
       props.datasources!.zarr_format
     ).catch(() => undefined);
     const maskedValues = getMaskedFlagValues(flagArray?.attrs);
@@ -370,10 +376,7 @@ async function applyAncillaryFlagMask(
     }
     const flags = await getGridVariableData({
       source,
-      variable: ZarrDataManager.resolveVariablePath(
-        varnameSelector.value,
-        flagVariable
-      ),
+      variable: flagPath,
       format: props.datasources!.zarr_format,
       selection,
     });

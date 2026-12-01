@@ -5,20 +5,17 @@ import type * as zarr from "zarrita";
 // (FVCOM, for one) write numbers at dry and land nodes, so those meanings hide the value.
 const MASKING_MEANINGS = new Set(["dry", "land"]);
 
-function toList(value: unknown): unknown[] {
-  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-    return Array.from(value as ArrayLike<unknown>);
-  }
-  return [];
-}
-
 /** Flag values whose meaning says the data at that location is not valid. */
 export function getMaskedFlagValues(attrs?: zarr.Attributes): number[] {
   const meanings = attrs?.flag_meanings;
   if (typeof meanings !== "string") {
     return [];
   }
-  const values = toList(attrs?.flag_values).map(Number);
+  const flagValues = attrs?.flag_values;
+  const values =
+    Array.isArray(flagValues) || ArrayBuffer.isView(flagValues)
+      ? Array.from(flagValues as ArrayLike<unknown>, Number)
+      : [];
   return meanings
     .split(/\s+/)
     .map((meaning, i) => (MASKING_MEANINGS.has(meaning) ? values[i] : NaN))
@@ -53,19 +50,18 @@ export function buildFlagSelection(
   return selection;
 }
 
-/** Sets data to NaN wherever the flag holds a masked value. False when the lengths differ. */
+/** Sets data to NaN wherever the flag holds a masked value; skipped when the lengths differ. */
 export function applyFlagMaskInPlace(
   data: Float32Array<ArrayBufferLike>,
   flags: ArrayLike<unknown>,
   maskedValues: number[]
-): boolean {
+) {
   if (flags.length !== data.length) {
-    return false;
+    return;
   }
   for (let i = 0; i < data.length; i++) {
     if (maskedValues.includes(Number(flags[i]))) {
       data[i] = NaN;
     }
   }
-  return true;
 }

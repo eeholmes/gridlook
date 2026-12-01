@@ -66,15 +66,13 @@ describe("buildFlagSelection", () => {
 describe("applyFlagMaskInPlace", () => {
   it("sets masked locations to NaN", () => {
     const data = new Float32Array([1, 2, 3, 4]);
-    expect(applyFlagMaskInPlace(data, Int32Array.of(1, 0, 1, 0), [0])).toBe(
-      true
-    );
+    applyFlagMaskInPlace(data, Int32Array.of(1, 0, 1, 0), [0]);
     expect(Array.from(data)).toEqual([1, NaN, 3, NaN]);
   });
 
   it("leaves data alone when lengths differ", () => {
     const data = new Float32Array([1, 2]);
-    expect(applyFlagMaskInPlace(data, Int32Array.of(0), [0])).toBe(false);
+    applyFlagMaskInPlace(data, Int32Array.of(0), [0]);
     expect(Array.from(data)).toEqual([1, 2]);
   });
 });

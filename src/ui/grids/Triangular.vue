@@ -10,6 +10,12 @@ import { useIrregularStreamlines } from "./composables/useIrregularStreamlines.t
 import { useScalarFieldCache } from "./composables/useScalarFieldCache.ts";
 import { useSharedGridLogic } from "./composables/useSharedGridLogic.ts";
 
+import {
+  applyFlagMaskInPlace,
+  buildFlagSelection,
+  getAncillaryVariableNames,
+  getMaskedFlagValues,
+} from "@/lib/data/ancillaryMask.ts";
 import { buildDimensionRangesAndIndices } from "@/lib/data/dimensionHandling.ts";
 import { currentLevel } from "@/lib/data/levels.ts";
 import {
@@ -45,7 +51,7 @@ import {
 import { makeInvertableGpuMeshMaterial } from "@/lib/shaders/gridShaders.ts";
 import type { TDimensionRange, TSources } from "@/lib/types/GlobeTypes.ts";
 import { useUrlParameterStore } from "@/store/paramStore.ts";
-import { useGlobeControlStore } from "@/store/store.ts";
+import { BUILTIN_LAYER_IDS, useGlobeControlStore } from "@/store/store.ts";
 import { useLog } from "@/ui/common/useLog.ts";
 
 const props = defineProps<{ datasources?: TSources }>();
@@ -193,6 +199,8 @@ function updateGeometryBatch(batch: TGridPositionBatch) {
     projectionHelper.value.type
   );
   mesh.frustumCulled = false;
+  // Without data every vertex would draw as 0, so show the mesh once its values arrive.
+  mesh.visible = false;
   meshes[batch.batchIndex] = mesh;
   getScene()?.add(mesh);
 }
@@ -202,6 +210,9 @@ function updateDataBatch(batch: TGridDataValueBatch) {
   if (!mesh) {
     throw new Error(`Missing triangular mesh batch ${batch.batchIndex}.`);
   }
+  mesh.visible =
+    store.layerStack.find((layer) => layer.id === BUILTIN_LAYER_IDS.GRID)
+      ?.visible ?? true;
   const dataAttribute = mesh.geometry.getAttribute("data_value");
   if (dataAttribute) {
     if (dataAttribute.count !== batch.dataValues.length) {
@@ -333,6 +344,50 @@ function fetchVariableData(selection: (number | null | zarr.Slice)[]) {
   });
 }
 
+// Hide values at dry and land locations when the variable names a CF status flag for them. The
+// flag is opened from the data variable's own store, so it does not depend on the dataset listing.
+async function applyAncillaryFlagMask(
+  datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
+  dimensionNames: string[],
+  indices: (number | null | zarr.Slice)[],
+  data: Float32Array<ArrayBufferLike>
+) {
+  const source = ZarrDataManager.getDatasetSource(
+    props.datasources!,
+    varnameSelector.value
+  );
+  for (const flagVariable of getAncillaryVariableNames(datavar.attrs)) {
+    const flagPath = ZarrDataManager.resolveVariablePath(
+      varnameSelector.value,
+      flagVariable
+    );
+    const flagArray = await ZarrDataManager.getVariableInfo(
+      source,
+      flagPath,
+      props.datasources!.zarr_format
+    ).catch(() => undefined);
+    const maskedValues = getMaskedFlagValues(flagArray?.attrs);
+    const selection = flagArray
+      ? buildFlagSelection(
+          dimensionNames,
+          indices,
+          flagArray.dimensionNames ?? []
+        )
+      : undefined;
+    if (maskedValues.length === 0 || !selection) {
+      continue;
+    }
+    const flags = await getGridVariableData({
+      source,
+      variable: flagPath,
+      format: props.datasources!.zarr_format,
+      selection,
+    });
+    applyFlagMaskInPlace(data, flags, maskedValues);
+    return;
+  }
+}
+
 // eslint-disable-next-line max-lines-per-function
 async function fetchAndRenderData(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
@@ -346,6 +401,7 @@ async function fetchAndRenderData(
   store.requestedSpatialRanges = null;
   const variableData = await fetchVariableData(indices);
   const plotData = castDataVarToFloat32(variableData);
+  await applyAncillaryFlagMask(datavar, dimensionNames, indices, plotData);
   if (!isCurrent()) {
     return;
   }

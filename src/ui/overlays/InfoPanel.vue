@@ -24,9 +24,22 @@ import {
   type TTimeInfo,
 } from "./infoPanel/types.ts";
 
-import { getLatLonData } from "@/lib/data/coordinateVariables.ts";
+import {
+  getLatLonData,
+  hasTrailingLonLatDimensions,
+} from "@/lib/data/coordinateVariables.ts";
 import { GRID_TYPES, type T_GRID_TYPES } from "@/lib/data/gridTypeDetector.ts";
-import { decodeTime, isTimeCoordinate } from "@/lib/data/timeHandling.ts";
+import {
+  coarsestLevel,
+  currentLevel,
+  hasLevels,
+  levelLabel,
+} from "@/lib/data/levels.ts";
+import {
+  decodeTime,
+  isTimeCoordinate,
+  isTimeUnits,
+} from "@/lib/data/timeHandling.ts";
 import { getMissingValue, getFillValue } from "@/lib/data/variableDecoding.ts";
 import { ZarrDataManager } from "@/lib/data/ZarrDataManager.ts";
 import type { TDatasetSource, TSources } from "@/lib/types/GlobeTypes.ts";
@@ -49,7 +62,14 @@ dayjs.extend(duration);
 const { logError } = useLog();
 
 const store = useGlobeControlStore();
-const { varnameDisplay, varnameSelector, varinfo } = storeToRefs(store);
+const {
+  varnameDisplay,
+  varnameSelector,
+  varinfo,
+  dimSlidersValues,
+  requestedDimRanges,
+  requestedSpatialRanges,
+} = storeToRefs(store);
 const sourceVariable = computed(
   () => varinfo.value?.derivedFrom?.u ?? varnameSelector.value
 );
@@ -82,9 +102,15 @@ const variableStandardName = computed(
 const groupAttrs = ref<zarr.Attributes | null>(null);
 const groupAttrsChain = ref<TGroupInfo[]>([]);
 const dimensions = ref<TInfoDimension[]>([]);
-
 const latSlice = ref<TCoordinateSlice | null>(null);
 const latDimensions = ref<TInfoDimension[]>([]);
+const isLonLatOrder = computed(() =>
+  hasTrailingLonLatDimensions(dimensions.value.map(({ name }) => name))
+);
+// Only 1-D lat/lon axes are transposed; 2-D lat/lon share the data's order.
+const isTransposed = computed(
+  () => isLonLatOrder.value && latDimensions.value.length === 1
+);
 const latLength = ref<number | null>(null);
 const latMin = ref<number | null>(null);
 const latMax = ref<number | null>(null);
@@ -96,18 +122,49 @@ const lonMax = ref<number | null>(null);
 
 const activeTab = ref<TInfoPanelTab>(InfoPanelTab.OVERVIEW);
 
+/**
+ * The level the chunk overview describes and, when its colour range is kept
+ * across levels, the coarsest level that is also loaded beneath it.
+ */
+const chunkLevel = computed(() => {
+  const sources = props.datasources;
+  if (!sources || !hasLevels(sources.levels, store.varnameSelector)) {
+    return null;
+  }
+  const selected = sources.selectedLevel ?? 0;
+  const coarsest = coarsestLevel(sources.levels);
+  return {
+    label: levelLabel(sources.levels[selected], selected),
+    backdrop:
+      coarsest !== undefined &&
+      coarsest !== selected &&
+      store.sharesLevelRange()
+        ? levelLabel(sources.levels[coarsest], coarsest)
+        : null,
+  };
+});
+
 const variableDtype = ref<string | null>(null);
 const variableChunks = ref<readonly (number | null)[] | null>(null);
+const variableShardShape = ref<readonly number[] | null>(null);
 const variableMissingValue = ref<number | null>(null);
 const variableFillValue = ref<number | null>(null);
 const timeInfo = ref<TTimeInfo | null>(null);
+// Mirrors when DataStorageSection shows its ChunksSection, which already lists
+// the dimensions; otherwise the plain dimensions table is shown instead.
+const showsChunks = computed(
+  () =>
+    !varinfo.value?.derivedFrom &&
+    variableChunks.value?.length === dimensions.value.length
+);
 const noTimeCoordinate = ref(false);
 let infoRequestId = 0;
 const error = ref<string | null>(null);
 
 function isSourceDifferent(source?: TDatasetSource) {
   const current =
-    props.datasources?.levels[0]?.datasources[sourceVariable.value ?? ""];
+    props.datasources &&
+    currentLevel(props.datasources).datasources[sourceVariable.value ?? ""];
   return (
     variableDtype.value !== null &&
     !!source &&
@@ -150,7 +207,13 @@ async function fetchTimeData(
     return null;
   }
 
-  const units = (timeVar.attrs?.units as string) || "unknown";
+  // Without "<unit> since <date>" (e.g. units "months") time is a plain
+  // dimension and gets no section of its own.
+  if (!isTimeUnits(timeVar.attrs?.units)) {
+    return undefined;
+  }
+
+  const units = timeVar.attrs.units;
   const calendar = (timeVar.attrs?.calendar as string) || "standard";
   const numTimesteps = timeVar.shape[0];
 
@@ -212,7 +275,10 @@ async function getTimeDimensionInfo(varname: string, requestId: number) {
 
   const timeDimIndex = arrayDims.findIndex((dim) => {
     const path = ZarrDataManager.resolveVariablePath(varname, dim);
-    const attrs = props.datasources?.levels[0].datasources[path]?.attrs ?? {};
+    const attrs =
+      (props.datasources &&
+        currentLevel(props.datasources).datasources[path]?.attrs) ??
+      {};
     return (
       timeDimNames.includes(dim.toLowerCase()) || isTimeCoordinate(dim, attrs)
     );
@@ -227,12 +293,12 @@ async function getTimeDimensionInfo(varname: string, requestId: number) {
   const timeDimName = arrayDims[timeDimIndex];
 
   try {
-    const varSource = props.datasources.levels[0].time;
+    const varSource = currentLevel(props.datasources).time;
     const info = varSource
       ? await fetchTimeData(varSource, timeDimName, varname)
       : null;
     if (requestId === infoRequestId && varname === sourceVariable.value) {
-      timeInfo.value = info;
+      timeInfo.value = info ?? null;
       noTimeCoordinate.value = info === null;
     }
   } catch (err) {
@@ -350,11 +416,16 @@ async function loadVariableDetails(
     props.datasources!,
     varname
   );
+  const shardShape = await ZarrDataManager.getShardShape(
+    variable,
+    props.datasources?.zarr_format
+  );
   if (requestId !== infoRequestId || varname !== sourceVariable.value) {
     return;
   }
   variableDtype.value = String(variable.dtype);
   variableChunks.value = variable.chunks;
+  variableShardShape.value = shardShape;
   const missingVal = getMissingValue(variable);
   variableMissingValue.value = Number.isNaN(missingVal) ? null : missingVal;
   const fillVal = getFillValue(variable);
@@ -403,6 +474,7 @@ function resetInfo() {
   error.value = null;
   variableDtype.value = null;
   variableChunks.value = null;
+  variableShardShape.value = null;
   variableMissingValue.value = null;
   variableFillValue.value = null;
   dimensions.value = [];
@@ -429,7 +501,7 @@ async function fetchInfo(requestId: number) {
   if (!props.datasources) {
     return;
   }
-  const level = props.datasources.levels[0];
+  const level = currentLevel(props.datasources);
   const hasVariable = !!varname && varname in level.datasources;
 
   try {
@@ -465,7 +537,13 @@ async function fetchInfo(requestId: number) {
 }
 
 watch(
-  [() => props.datasources, sourceVariable, () => props.isOpen],
+  [
+    () => props.datasources,
+    // a level switch keeps the object, and with shared keys the varname
+    () => props.datasources?.selectedLevel,
+    sourceVariable,
+    () => props.isOpen,
+  ],
   () => {
     const requestId = ++infoRequestId;
     if (props.isOpen) {
@@ -529,13 +607,37 @@ watch(
             :dimensions="dimensions"
             :variable-dtype="variableDtype"
             :variable-chunks="variableChunks"
+            :variable-shard-shape="variableShardShape"
             :variable-missing-value="variableMissingValue"
             :variable-fill-value="variableFillValue"
             :zarr-format="datasources?.zarr_format ?? null"
+            :dim-ranges="requestedDimRanges ?? varinfo?.dimRanges ?? null"
+            :spatial-ranges="requestedSpatialRanges"
+            :level="chunkLevel"
+            :dim-indices="dimSlidersValues"
           />
-          <DimensionsSection :dimensions="dimensions" />
+          <DimensionsSection v-if="!showsChunks" :dimensions="dimensions" />
+          <div
+            v-if="isLonLatOrder"
+            class="notification is-warning is-light is-size-7 py-2 px-3"
+          >
+            Longitude comes before latitude in the dimensions. The CF
+            Conventions recommend the order time, height or depth, latitude,
+            longitude (<a
+              href="https://cfconventions.org/cf-conventions/cf-conventions.html#dimensions"
+              target="_blank"
+              rel="noopener noreferrer"
+              >section 2.4 Dimensions</a
+            >).
+            <template v-if="isTransposed">
+              The data is transposed to be displayed.
+            </template>
+          </div>
           <p
-            v-if="timeInfo && isSourceDifferent(datasources?.levels[0]?.time)"
+            v-if="
+              timeInfo &&
+              isSourceDifferent(datasources && currentLevel(datasources).time)
+            "
             class="is-size-7 has-text-danger mb-2"
           >
             Time variable is from a different file and may not be correctly
@@ -546,7 +648,9 @@ watch(
             :no-time-coordinate="noTimeCoordinate"
           />
           <p
-            v-if="isSourceDifferent(datasources?.levels[0]?.grid)"
+            v-if="
+              isSourceDifferent(datasources && currentLevel(datasources).grid)
+            "
             class="is-size-7 has-text-danger mb-2"
           >
             Grid related dimensions are from a different file and may not be

@@ -8,8 +8,10 @@ import {
   isIcechunkStorePath,
   parseStorePath,
 } from "./icechunkStore.ts";
+import { currentLevel } from "./levels.ts";
 import { isRemoteNetCDFSource } from "./localNetCDF.ts";
 import { getLocalZarrStore, isLocalZarrSource } from "./localZarr.ts";
+import { withMetadataJsonCheck } from "./metadataJson.ts";
 import type { NetCDFArray, NetCDFGroup, TNetCDFBackend } from "./netCDF.ts";
 import {
   createReferenceStore,
@@ -97,7 +99,7 @@ export class ZarrDataManager {
       const localCache = new QuickLRU<string, Uint8Array | undefined>({
         maxSize: 512,
       });
-      return zarr.extendStore(localStore, (s) =>
+      return zarr.extendStore(localStore, withMetadataJsonCheck, (s) =>
         zarr.withByteCaching(s, { cache: localCache })
       );
     }
@@ -134,10 +136,25 @@ export class ZarrDataManager {
     });
     const fetchStore = zarr.extendStore(
       store,
+      withMetadataJsonCheck,
       (s) => zarr.withRangeCoalescing(s, { coalesceSize: 32768 }),
       (s) => zarr.withByteCaching(s, { cache: cache })
     );
     return fetchStore;
+  }
+
+  // v2 metadata is served from `.zmetadata` when there is one, instead of
+  // reading every `.zgroup`/`.zarray`/`.zattrs`.
+  private static async openRoot(storePath: string, format?: TZarrFormat) {
+    const store = await this.createNewStore(
+      storePath,
+      format === ZARR_FORMAT.ICECHUNK
+    );
+    return zarr.root(
+      format === ZARR_FORMAT.V2
+        ? await zarr.withMaybeConsolidatedMetadata(store, { format: "v2" })
+        : store
+    );
   }
 
   private static async getDataset(
@@ -165,18 +182,13 @@ export class ZarrDataManager {
     const storePath = this.normalizeStorePath(datasource.store);
     if (!this.pendingStore || this.fetchStorePath !== storePath) {
       this.fetchStorePath = storePath;
-      this.pendingStore = this.createNewStore(
-        storePath,
-        format === ZARR_FORMAT.ICECHUNK
-      )
-        .then((s) => zarr.root(s))
-        .catch((e) => {
-          // Clear the cache on failure so callers can retry.
-          if (this.fetchStorePath === storePath) {
-            this.pendingStore = null;
-          }
-          throw e;
-        });
+      this.pendingStore = this.openRoot(storePath, format).catch((e) => {
+        // Clear the cache on failure so callers can retry.
+        if (this.fetchStorePath === storePath) {
+          this.pendingStore = null;
+        }
+        throw e;
+      });
     }
     // Capture locally so a concurrent path switch cannot swap the store under us.
     const root = await this.pendingStore;
@@ -306,6 +318,30 @@ export class ZarrDataManager {
     return zarr.get(array, null, options);
   }
 
+  /**
+   * Shard shape of a sharded Zarr v3 array, or null if it is not sharded.
+   * zarrita only exposes the inner chunk shape, so the shape is read from the
+   * array's zarr.json, which the byte-caching store already holds.
+   */
+  static async getShardShape(
+    array: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
+    format?: TZarrFormat
+  ): Promise<number[] | null> {
+    if (format === ZARR_FORMAT.V2 || this.isNetCDFNode(array)) {
+      return null;
+    }
+    const bytes = await array.store.get(array.resolve("zarr.json").path);
+    if (!bytes) {
+      return null;
+    }
+    const meta = JSON.parse(new TextDecoder().decode(bytes)) as {
+      codecs?: { name: string }[];
+      chunk_grid?: { configuration?: { chunk_shape?: number[] } };
+    };
+    const isSharded = meta.codecs?.some((c) => c.name === "sharding_indexed");
+    return (isSharded && meta.chunk_grid?.configuration?.chunk_shape) || null;
+  }
+
   static async getCRSInfo(
     datasource: TSources,
     variable: string
@@ -372,7 +408,7 @@ export class ZarrDataManager {
     datasources: TSources,
     varname: string
   ): TDatasetSource {
-    return datasources.levels[0].datasources[varname];
+    return currentLevel(datasources).datasources[varname];
   }
 
   static async getDimensionNames(datasources: TSources, varname: string) {

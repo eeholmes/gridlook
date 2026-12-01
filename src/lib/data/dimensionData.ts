@@ -1,6 +1,7 @@
 import * as zarr from "zarrita";
 
-import { decodeTime } from "./timeHandling.ts";
+import { currentLevel } from "./levels.ts";
+import { decodeTime, isTimeUnits } from "./timeHandling.ts";
 import { ZarrDataManager } from "./ZarrDataManager.ts";
 
 import type {
@@ -47,7 +48,7 @@ async function getTimeInfo(
     return {};
   }
   try {
-    const myDatasource = datasources.levels[0].time;
+    const myDatasource = currentLevel(datasources).time;
     const timevalues = (
       await ZarrDataManager.getVariableData(
         myDatasource,
@@ -60,6 +61,15 @@ async function getTimeInfo(
       myDatasource,
       ZarrDataManager.resolveVariablePath(variable, "time")
     );
+    // Without "<unit> since <date>" (e.g. units "months") it is a plain axis.
+    if (!isTimeUnits(timevar.attrs.units)) {
+      return await getDimensionInfo(
+        myDatasource,
+        dimensionRanges[dimensionIndex],
+        index,
+        variable
+      );
+    }
     return {
       values: timevalues,
       current: decodeTime(timevalues[index], timevar.attrs),
@@ -142,7 +152,7 @@ export async function fetchDimensionDetails(
         );
       }
       return getDimensionInfo(
-        datasources.levels[0].datasources[currentVariable],
+        currentLevel(datasources).datasources[currentVariable],
         dim!,
         dimSlidersValues[i] as number,
         currentVariable

@@ -315,9 +315,10 @@ async function getDimensionValues(
 /* eslint-disable-next-line max-lines-per-function */
 async function fetchAndRenderData(
   datavar: zarr.Array<zarr.DataType, zarr.AsyncReadable>,
-  isCurrent: () => boolean
+  isCurrent: () => boolean,
+  stageDisplay: boolean
 ) {
-  const deferDisplay = store.isStreamlineLayerEnabled();
+  const deferDisplay = store.isStreamlineLayerEnabled() || stageDisplay;
   const {
     latitudes,
     longitudes,
@@ -326,6 +327,8 @@ async function fetchAndRenderData(
     dimensions,
     geographicDimensions,
   } = await buildDimensionConfig(datavar);
+  store.requestedDimRanges = dimensionRanges;
+  store.requestedSpatialRanges = null;
   const rawData = castDataVarToFloat32(
     await fetchIrregularVariableData(indices)
   );
